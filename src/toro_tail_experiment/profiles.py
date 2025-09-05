@@ -41,10 +41,21 @@ def extract_profiles(cfg: Dict[str, Any], grid: Dict[str, Any],
     x, y, z = grid["x"], grid["y"], grid["z"]
     h = grid["h"]
 
+    # Convert grid arrays to NumPy if they're CuPy
+    if hasattr(x, 'get'):
+        x = x.get()
+    if hasattr(y, 'get'):
+        y = y.get()
+    if hasattr(z, 'get'):
+        z = z.get()
+    if hasattr(phi, 'get'):
+        phi = phi.get()
+
     profiles = {}
 
     # T1: Normal to tube wall - along x-axis at y=R, z=0
-    y_idx = np.abs(y[:, 0, 0] - R).argmin()
+    # Find closest y-coordinate to R
+    y_idx = np.abs(y[0, :, 0] - R).argmin()
     z_idx = np.abs(z[0, 0, :] - 0.0).argmin()
 
     phi_line_T1 = phi[:, y_idx, z_idx]
@@ -56,7 +67,7 @@ def extract_profiles(cfg: Dict[str, Any], grid: Dict[str, Any],
     profiles["T1"] = np.column_stack([s_T1, phi_line_T1, dphi_T1])
 
     # T2: Radial line in major torus plane - along y-axis at x=0, z=0
-    x_idx = np.abs(x[0, :, 0] - 0.0).argmin()
+    x_idx = np.abs(x[:, 0, 0] - 0.0).argmin()
     z_idx2 = np.abs(z[0, 0, :] - 0.0).argmin()
 
     phi_line_T2 = phi[x_idx, :, z_idx2]
@@ -67,17 +78,20 @@ def extract_profiles(cfg: Dict[str, Any], grid: Dict[str, Any],
     rho_T2 = np.abs(y_line)  # Use absolute value for symmetry
     profiles["T2"] = np.column_stack([rho_T2, phi_line_T2, dphi_T2])
 
-    # T3: Far-field profile - along z-axis at x=0, y=0
-    x_idx3 = np.abs(x[:, 0, 0] - 0.0).argmin()
-    y_idx3 = np.abs(y[0, :, 0] - 0.0).argmin()
-
-    phi_line_T3 = phi[x_idx3, y_idx3, :]
-    z_line = z[x_idx3, y_idx3, :]
+    # T3: Far-field profile - along radial direction in xy-plane at z=0
+    z_idx3 = np.abs(z[0, 0, :] - 0.0).argmin()
+    
+    # Extract diagonal line from origin to corner
+    n_points = min(x.shape[0], y.shape[1])
+    phi_line_T3 = np.zeros(n_points)
+    rho_T3 = np.zeros(n_points)
+    
+    for i in range(n_points):
+        phi_line_T3[i] = phi[i, i, z_idx3]
+        rho_T3[i] = np.sqrt(x[i, i, z_idx3]**2 + y[i, i, z_idx3]**2)
+    
     dphi_T3 = np.gradient(phi_line_T3, h)
-
-    # Distance from origin
-    r_T3 = np.abs(z_line)
-    profiles["T3"] = np.column_stack([r_T3, phi_line_T3, dphi_T3])
+    profiles["T3"] = np.column_stack([rho_T3, phi_line_T3, dphi_T3])
 
     return profiles
 
@@ -107,10 +121,10 @@ def fit_hypothesis_T1(profile_data: np.ndarray, cfg: Dict[str, Any]) -> Dict[str
     s = profile_data[:, 0]
     phi = profile_data[:, 1]
 
-    # Only use points outside the tube (s > 0) and with positive phi
-    mask = (s > 0) & (phi > 0)
+    # Only use points outside the tube (s > 0) and with non-zero phi
+    mask = (s > 0) & (phi != 0)
     s_fit = s[mask]
-    phi_fit = phi[mask]
+    phi_fit = np.abs(phi[mask])  # Use absolute value for fitting
 
     if len(s_fit) < 5:
         return {
@@ -194,9 +208,9 @@ def fit_hypothesis_T2(profile_data: np.ndarray, cfg: Dict[str, Any]) -> Dict[str
     phi = profile_data[:, 1]
 
     # Focus on region around major radius R
-    mask = (rho > 0.5 * R) & (rho < 1.5 * R) & (phi > 0)
+    mask = (rho > 0.5 * R) & (rho < 1.5 * R) & (phi != 0)
     rho_fit = rho[mask]
-    phi_fit = phi[mask]
+    phi_fit = np.abs(phi[mask])  # Use absolute value for fitting
 
     if len(rho_fit) < 5:
         return {
@@ -299,7 +313,7 @@ def fit_hypothesis_T3(profile_data: np.ndarray, cfg: Dict[str, Any]) -> Dict[str
         mask = rho > 0
 
     rho_fit = rho[mask]
-    phi_fit = phi_measured[mask]
+    phi_fit = np.abs(phi_measured[mask])  # Use absolute value for fitting
 
     if len(rho_fit) < 3:
         # Not enough data points for fitting
@@ -317,13 +331,15 @@ def fit_hypothesis_T3(profile_data: np.ndarray, cfg: Dict[str, Any]) -> Dict[str
 
     # Fit power law model
     def power_law_func(rho_vals, phi0, p):
+        # Avoid division by zero and negative values
+        rho_vals = np.maximum(rho_vals, 1e-10)
         return phi0 * rho_vals**(-p)
 
     # Initial guesses
-    phi0_guess = phi_fit.max() if len(phi_fit) > 0 else 1.0
+    phi0_guess = np.abs(phi_fit).max() if len(phi_fit) > 0 else 1.0
     L_guess = R * 2.0
     beta_guess = 0.5
-    p_guess = 0.5
+    p_guess = 2.0  # More realistic for far-field decay
 
     # Fit stretched exponential
     try:
@@ -353,7 +369,7 @@ def fit_hypothesis_T3(profile_data: np.ndarray, cfg: Dict[str, Any]) -> Dict[str
         popt_power, pcov_power = curve_fit(
             power_law_func, rho_fit, phi_fit,
             p0=[phi0_guess, p_guess],
-            bounds=([0, 0], [np.inf, np.inf]),
+            bounds=([0, 0.1], [np.inf, 10.0]),  # Limit p to reasonable range
             maxfev=10000
         )
         phi0_power, p_power = popt_power

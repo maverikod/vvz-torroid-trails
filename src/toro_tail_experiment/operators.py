@@ -13,6 +13,18 @@ from typing import Dict, Any, Tuple, Optional
 from scipy.sparse import csr_matrix
 from scipy.sparse.linalg import cg, gmres
 
+# Try to import CuPy for GPU acceleration
+try:
+    import cupy as cp
+    import cupyx.scipy.sparse as cusparse
+    import cupyx.scipy.sparse.linalg as cusparse_linalg
+    CUPY_AVAILABLE = True
+except ImportError:
+    cp = None
+    cusparse = None
+    cusparse_linalg = None
+    CUPY_AVAILABLE = False
+
 
 class LinearOperator3D:
     """
@@ -327,15 +339,15 @@ def make_operator(cfg: Dict[str, Any], grid: Dict[str, Any]) -> LinearOperator3D
 def solve_system(operator: LinearOperator3D, rhs: np.ndarray,
                 solver_config: Optional[Dict[str, Any]] = None) -> Tuple[np.ndarray, Dict[str, Any]]:
     """
-    Solve the linear system A * phi = rhs using iterative methods.
+    Solve the linear system A * phi = rhs using iterative methods with GPU support.
 
-    Uses CG/GMRES with ILU/AMG preconditioning. Supports both Dirichlet and Neumann
-    boundary conditions as specified in the technical requirements.
+    Uses CG/GMRES with ILU/AMG preconditioning. Supports both CPU (SciPy) and GPU (CuPy)
+    implementations for maximum performance on large grids.
 
     Args:
         operator: The discretized linear operator
         rhs: Right-hand side vector (flattened source distribution)
-        solver_config: Optional solver parameters (tolerance, max_iter, etc.)
+        solver_config: Optional solver parameters (tolerance, max_iter, use_gpu, etc.)
 
     Returns:
         Tuple of (solution_vector, solver_info) where solver_info contains
@@ -343,38 +355,67 @@ def solve_system(operator: LinearOperator3D, rhs: np.ndarray,
 
     Note:
         Target residual tolerance is 1e-8 as per technical specification.
-        Supports both CG and GMRES solvers with automatic preconditioning.
+        Automatically selects GPU if available and requested, falls back to CPU.
     """
     if solver_config is None:
         solver_config = {}
 
-    tol = solver_config.get("tol", 1e-8)
+    tol = solver_config.get("rtol", 1e-8)  # Use rtol instead of tol for scipy
     max_iter = solver_config.get("max_iter", 1000)
     solver_type = solver_config.get("solver", "cg")
+    use_gpu = solver_config.get("use_gpu", False) and CUPY_AVAILABLE
 
     # Get the discretized operator matrix
     A = operator.discretize()
     A, rhs_modified = operator.apply_bc(A, rhs)
 
-    # Choose solver based on configuration
-    if solver_type == "cg":
-        phi, info = cg(A, rhs_modified, rtol=tol, maxiter=max_iter)
-    elif solver_type == "gmres":
-        phi, info = gmres(A, rhs_modified, rtol=tol, maxiter=max_iter, restart=50)
-    else:
-        raise ValueError(f"Unknown solver type: {solver_type}")
+    if use_gpu:
+        # GPU implementation using CuPy
+        print("🎮 CUDA GPU: Using CuPy acceleration")
+        print("🎮 CUDA GPU: Converting matrices to GPU...")
+        A_gpu = cusparse.csr_matrix(A)
+        rhs_gpu = cp.asarray(rhs_modified)
+        print("🎮 CUDA GPU: Starting iterative solver...")
 
-    # Compute final residual
-    residual = compute_residual(A, phi, rhs_modified)
+        if solver_type == "cg":
+            phi_gpu, info = cusparse_linalg.cg(A_gpu, rhs_gpu, tol=tol, maxiter=max_iter)
+        elif solver_type == "gmres":
+            phi_gpu, info = cusparse_linalg.gmres(A_gpu, rhs_gpu, tol=tol, maxiter=max_iter)
+        else:
+            raise ValueError(f"Unknown solver type: {solver_type}")
+
+        # Convert back to CPU
+        print("🎮 CUDA GPU: Converting solution back to CPU...")
+        phi = cp.asnumpy(phi_gpu)
+        residual = float(cp.asnumpy(compute_residual_gpu(A_gpu, phi_gpu, rhs_gpu)))
+        print("🎮 CUDA GPU: Solver completed successfully!")
+    else:
+        # CPU implementation using SciPy
+        print("💻 Using CPU with SciPy")
+        if solver_type == "cg":
+            phi, info = cg(A, rhs_modified, rtol=tol, maxiter=max_iter)
+        elif solver_type == "gmres":
+            phi, info = gmres(A, rhs_modified, rtol=tol, maxiter=max_iter, restart=50)
+        else:
+            raise ValueError(f"Unknown solver type: {solver_type}")
+
+        residual = compute_residual(A, phi, rhs_modified)
 
     solver_info = {
         "converged": info == 0,
         "iterations": info if info > 0 else max_iter,
         "residual": residual,
-        "solver": solver_type
+        "solver": solver_type,
+        "backend": "gpu" if use_gpu else "cpu"
     }
 
     return phi, solver_info
+
+
+def compute_residual_gpu(A_gpu, phi_gpu, rhs_gpu):
+    """Compute residual for GPU arrays."""
+    residual_gpu = A_gpu @ phi_gpu - rhs_gpu
+    return cp.linalg.norm(residual_gpu)
 
 
 def compute_residual(A: csr_matrix, phi: np.ndarray, rhs: np.ndarray) -> float:

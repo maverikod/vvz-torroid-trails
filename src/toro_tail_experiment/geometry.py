@@ -11,6 +11,20 @@ email: vasilyvz@gmail.com
 import numpy as np
 from typing import Dict, Any
 
+# Try to import CuPy for GPU acceleration
+try:
+    import cupy as cp
+    CUPY_AVAILABLE = True
+except ImportError:
+    cp = None
+    CUPY_AVAILABLE = False
+
+def get_array_module(use_gpu: bool = False):
+    """Get the appropriate array module (NumPy or CuPy) based on GPU availability."""
+    if use_gpu and CUPY_AVAILABLE:
+        return cp
+    return np
+
 
 def make_grid(cfg: Dict[str, Any]) -> Dict[str, Any]:
     """
@@ -36,13 +50,23 @@ def make_grid(cfg: Dict[str, Any]) -> Dict[str, Any]:
         requirements. Grid spacing h should be tested with values R/40, R/60,
         R/80 for convergence studies.
     """
+    use_gpu = cfg.get("use_gpu", False)
+    if use_gpu:
+        print("🎮 CUDA GPU: Creating computational grid on GPU...")
+    xp = get_array_module(use_gpu)
+
     Lbox = float(cfg.get("Lbox", 8.0))
     h = float(cfg.get("h", 0.05))
-    xs = np.arange(-Lbox, Lbox + h, h)
-    ys = np.arange(-Lbox, Lbox + h, h)
-    zs = np.arange(-Lbox, Lbox + h, h)
-    x, y, z = np.meshgrid(xs, ys, zs, indexing="ij")
-    return {"x": x, "y": y, "z": z, "h": h}
+    xs = xp.arange(-Lbox, Lbox + h, h)
+    ys = xp.arange(-Lbox, Lbox + h, h)
+    zs = xp.arange(-Lbox, Lbox + h, h)
+    x, y, z = xp.meshgrid(xs, ys, zs, indexing="ij")
+
+    # Store GPU flag for later use
+    result = {"x": x, "y": y, "z": z, "h": h, "use_gpu": use_gpu}
+    if use_gpu:
+        print(f"🎮 CUDA GPU: Grid created - shape: {x.shape}, GPU arrays: {hasattr(x, 'device')}")
+    return result
 
 
 def make_torus_source(cfg: Dict[str, Any],
@@ -76,8 +100,18 @@ def make_torus_source(cfg: Dict[str, Any],
     J0 = float(cfg.get("J0", 1.0))
 
     x, y, z = grid["x"], grid["y"], grid["z"]
+
+    use_gpu = grid.get("use_gpu", False)
+    xp = get_array_module(use_gpu)
+    
     d_tube = distance_to_torus_tube(x, y, z, R, a)
-    J = J0 * np.exp(-(d_tube**2) / (2 * sigma**2))
+    J = J0 * xp.exp(-(d_tube**2) / (2 * sigma**2))
+
+    # Convert back to NumPy if using GPU (for scipy compatibility)
+    if use_gpu and hasattr(J, 'get'):
+        print("🎮 CUDA GPU: Converting source array back to CPU for solver...")
+        J = J.get()
+
     return J
 
 
@@ -100,6 +134,7 @@ def distance_to_torus_tube(x: np.ndarray, y: np.ndarray, z: np.ndarray,
         - d_tube = 0: point is on the torus surface
         - d_tube > 0: point is outside the torus tube
     """
+    # Always use NumPy for compatibility
     # Distance from z-axis in xy-plane
     rho = np.sqrt(x**2 + y**2)
 

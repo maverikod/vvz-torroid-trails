@@ -46,18 +46,23 @@ def compute_balance_integral(cfg: Dict[str, Any],
     mu = float(cfg.get("mu", 0.0))
     R = float(cfg.get("R", 1.0))
 
-    # Compute gradient magnitude squared
-    grad_phi = np.gradient(phi, h, axis=[0, 1, 2])
-    grad2 = grad_phi[0]**2 + grad_phi[1]**2 + grad_phi[2]**2
-
     # Choose coefficient based on variant
     coeff = alpha if variant == "V1" else D
 
-    # Compute integrand
-    integrand = coeff * grad2 + mu**2 * phi**2 - phi * J
+    # Handle both NumPy and CuPy arrays
+    # Compute gradient - ensure all arrays are NumPy
+    grad_phi = np.gradient(phi, h)
+    grad2 = grad_phi[0]**2 + grad_phi[1]**2 + grad_phi[2]**2
 
-    # Compute total integral
-    I_bal = integrand.sum() * (h**3)
+    # Compute integrand - all arrays should be NumPy at this point
+    integrand = coeff * grad2 + mu**2 * phi**2 - phi * J
+    
+    # Ensure integrand is NumPy array
+    if hasattr(integrand, 'get'):
+        integrand = integrand.get()
+    
+    total_sum = integrand.sum()
+    I_bal = total_sum * (h**3)
 
     # Decompose by zones
     zone_contributions = decompose_by_zones(grid, integrand, R)
@@ -220,7 +225,15 @@ def decompose_by_zones(grid: Dict[str, Any], integrand: np.ndarray,
     h = grid["h"]
     x, y, z = grid["x"], grid["y"], grid["z"]
 
-    # Compute radial distance from z-axis
+    # All arrays should be NumPy at this point
+    # Convert grid arrays to NumPy if they're CuPy
+    if hasattr(x, 'get'):
+        x = x.get()
+    if hasattr(y, 'get'):
+        y = y.get()
+    if hasattr(z, 'get'):
+        z = z.get()
+    
     rho = np.sqrt(x**2 + y**2)
 
     # Define zone boundaries

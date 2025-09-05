@@ -35,7 +35,7 @@ def main() -> None:
         validate_configuration(cfg)
 
         # Setup output directory
-        out_dir = cfg.get("out_dir", "./results/exp01")
+    out_dir = cfg.get("out_dir", "./results/exp01")
         io_utils.validate_output_directory(out_dir)
 
         print("🌀 Toroidal Tail Experiment")
@@ -156,10 +156,19 @@ def run_single_experiment(cfg: Dict[str, Any], out_dir: str) -> Dict[str, Any]:
     operator = operators.make_operator(cfg, grid)
 
     print("🔢 Solving PDE system...")
-    phi, solver_info = operators.solve_system(operator, J.flatten())
+    solver_config = {"use_gpu": cfg.get("use_gpu", False)}
+    phi, solver_info = operators.solve_system(operator, J.flatten(), solver_config)
 
     # Reshape solution back to 3D
     phi_3d = phi.reshape(J.shape)
+
+    # Convert to NumPy if it's CuPy
+    if hasattr(phi_3d, 'get'):
+        phi_3d = phi_3d.get()
+
+    # Convert J to NumPy if it's CuPy
+    if hasattr(J, 'get'):
+        J = J.get()
 
     print("⚖️  Computing balance integral...")
     I_bal, zone_parts = balance.compute_balance_integral(cfg, grid, phi_3d, J)
@@ -169,8 +178,13 @@ def run_single_experiment(cfg: Dict[str, Any], out_dir: str) -> Dict[str, Any]:
     if balance_method == "C1":
         print("🔧 Applying balance correction C1...")
         J_corrected = balance.apply_balance_method_C1(cfg, grid, J, operator)
-        phi_corrected, _ = operators.solve_system(operator, J_corrected.flatten())
+        phi_corrected, _ = operators.solve_system(operator, J_corrected.flatten(), solver_config)
         phi_3d = phi_corrected.reshape(J.shape)
+
+        # Convert to NumPy if it's CuPy
+        if hasattr(phi_3d, 'get'):
+            phi_3d = phi_3d.get()
+
         I_bal, zone_parts = balance.compute_balance_integral(cfg, grid, phi_3d, J_corrected)
     elif balance_method == "C2":
         print("🔧 Applying balance correction C2...")

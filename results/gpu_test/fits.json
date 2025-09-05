@@ -1,0 +1,36 @@
+{
+  "T1": {
+    "model": "failed",
+    "params": {
+      "phi0": null,
+      "ell1": null,
+      "c3": null
+    },
+    "rmse": Infinity,
+    "aic": Infinity,
+    "bic": Infinity
+  },
+  "T2": {
+    "model": "failed",
+    "params": {
+      "phi0": null,
+      "w2": null,
+      "center": null
+    },
+    "rmse": Infinity,
+    "aic": Infinity,
+    "bic": Infinity
+  },
+  "T3": {
+    "model": "power_law",
+    "params": {
+      "phi0": 1e-10,
+      "L": null,
+      "beta": null,
+      "p": 0.5
+    },
+    "rmse": 0.015882806505629475,
+    "aic": -546.1630738432054,
+    "bic": -540.9328328095229
+  }
+}
