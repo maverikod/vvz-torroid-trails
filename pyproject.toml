@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=65", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "toro-tail-experiment"
+version = "0.1.0"
+description = "Численный эксперимент: профиль хвоста скалярного поля вокруг тороидального источника (чистая постановка)"
+readme = "README.md"
+authors = [{name="Your Name", email="you@example.com"}]
+license = {text = "MIT"}
+requires-python = ">=3.9"
+dependencies = [
+  "numpy>=1.22",
+  "scipy>=1.9",
+  "pyyaml>=6.0"
+]
+
+[project.urls]
+Homepage = "https://example.com"
+Repository = "https://example.com/repo"
+
+[project.scripts]
+toro-solver = "toro_tail_experiment.cli:main"
