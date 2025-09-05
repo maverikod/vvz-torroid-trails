@@ -12,8 +12,9 @@ import numpy as np
 from typing import Dict, Any, Tuple, Optional
 
 
-def compute_balance_integral(cfg: Dict[str, Any], grid: Dict[str, np.ndarray],
-                           phi: np.ndarray, J: np.ndarray) -> Tuple[float, Dict[str, float]]:
+def compute_balance_integral(cfg: Dict[str, Any],
+                           grid: Dict[str, Any], phi: np.ndarray,
+                           J: np.ndarray) -> Tuple[float, Dict[str, float]]:
     """
     Compute the balance integral I_bal and its decomposition by zones.
 
@@ -34,19 +35,44 @@ def compute_balance_integral(cfg: Dict[str, Any], grid: Dict[str, np.ndarray],
         contains the integral contributions from core, ring, and far zones
 
     Note:
-        The balance condition is critical for verifying the physical correctness
-        of the solution. Target tolerance is |I_bal| ≤ 10^{-6} * I_scale.
+        The balance condition is critical for verifying the physical
+        correctness of the solution. Target tolerance is |I_bal| ≤ 10^{-6}
+        * I_scale.
     """
-    raise NotImplementedError
+    h = grid["h"]
+    variant = cfg.get("variant", "V1")
+    alpha = float(cfg.get("alpha", 1.0))
+    D = float(cfg.get("D", 1.0))
+    mu = float(cfg.get("mu", 0.0))
+    R = float(cfg.get("R", 1.0))
+
+    # Compute gradient magnitude squared
+    grad_phi = np.gradient(phi, h, axis=[0, 1, 2])
+    grad2 = grad_phi[0]**2 + grad_phi[1]**2 + grad_phi[2]**2
+
+    # Choose coefficient based on variant
+    coeff = alpha if variant == "V1" else D
+
+    # Compute integrand
+    integrand = coeff * grad2 + mu**2 * phi**2 - phi * J
+
+    # Compute total integral
+    I_bal = integrand.sum() * (h**3)
+
+    # Decompose by zones
+    zone_contributions = decompose_by_zones(grid, integrand, R)
+
+    return float(I_bal), zone_contributions
 
 
-def apply_balance_method_C1(cfg: Dict[str, Any], grid: Dict[str, np.ndarray],
-                           J: np.ndarray, operator: Any) -> np.ndarray:
+def apply_balance_method_C1(cfg: Dict[str, Any],
+                           grid: Dict[str, Any], J: np.ndarray,
+                           operator: Any) -> np.ndarray:
     """
     Apply balance method C1: Neutral source correction.
 
-    Creates a neutral source J' = J - c₀K where K is chosen such that ∫J' dV = 0.
-    The constant c₀ is determined to ensure integral neutrality.
+    Creates a neutral source J' = J - c₀K where K is chosen such that
+    ∫J' dV = 0. The constant c₀ is determined to ensure integral neutrality.
 
     Args:
         cfg: Configuration dictionary
@@ -61,11 +87,33 @@ def apply_balance_method_C1(cfg: Dict[str, Any], grid: Dict[str, np.ndarray],
         This method modifies the source to ensure ∫J' dV = 0 before solving.
         Requires solving for the constant c₀ using the operator properties.
     """
-    raise NotImplementedError
+    h = grid["h"]
+
+    # Compute total integral of source
+    J_total = J.sum() * (h**3)
+
+    # Volume of domain
+    volume = np.prod(J.shape) * (h**3)
+
+    # Constant c₀ to ensure neutrality
+    c0 = J_total / volume
+
+    # Create correction term K (constant function)
+    K = np.ones_like(J)
+
+    # Apply correction: J' = J - c₀K
+    J_prime = J - c0 * K
+
+    # Verify neutrality (should be close to zero)
+    J_prime_total = J_prime.sum() * (h**3)
+    assert abs(J_prime_total) < 1e-12, f"Neutrality check failed: {J_prime_total}"
+
+    return J_prime
 
 
-def apply_balance_method_C2(cfg: Dict[str, Any], grid: Dict[str, np.ndarray],
-                           phi: np.ndarray, J: np.ndarray, operator: Any,
+def apply_balance_method_C2(cfg: Dict[str, Any],
+                           grid: Dict[str, Any], phi: np.ndarray,
+                           J: np.ndarray, operator: Any,
                            basis_functions: Optional[list] = None) -> np.ndarray:
     """
     Apply balance method C2: Projection correction.
@@ -88,10 +136,70 @@ def apply_balance_method_C2(cfg: Dict[str, Any], grid: Dict[str, np.ndarray],
         Uses projection onto a low-dimensional subspace spanned by smooth basis functions.
         More general than C1 but requires solving a small linear system.
     """
-    raise NotImplementedError
+    h = grid["h"]
+    variant = cfg.get("variant", "V1")
+    alpha = float(cfg.get("alpha", 1.0))
+    D = float(cfg.get("D", 1.0))
+    mu = float(cfg.get("mu", 0.0))
+
+    # Use default basis functions if not provided
+    if basis_functions is None:
+        basis_functions = [
+            np.ones_like(phi),  # Constant function
+            grid["x"],          # Linear in x
+            grid["y"],          # Linear in y
+        ]
+
+    n_basis = len(basis_functions)
+    coeff = alpha if variant == "V1" else D
+
+    # Build the matrix for the projection system
+    A = np.zeros((n_basis, n_basis))
+    b = np.zeros(n_basis)
+
+    # Compute current balance integral
+    I_bal_current, _ = compute_balance_integral(cfg, grid, phi, J)
+
+    # For each basis function pair
+    for i in range(n_basis):
+        for j in range(n_basis):
+            # Compute <∇ψᵢ, ∇ψⱼ> + μ²<ψᵢ, ψⱼ>
+            grad_psi_i = np.gradient(basis_functions[i], h, axis=[0, 1, 2])
+            grad_psi_j = np.gradient(basis_functions[j], h, axis=[0, 1, 2])
+
+            grad_dot = (grad_psi_i[0] * grad_psi_j[0] +
+                       grad_psi_i[1] * grad_psi_j[1] +
+                       grad_psi_i[2] * grad_psi_j[2])
+
+            A[i, j] = (coeff * grad_dot + mu**2 * basis_functions[i] * basis_functions[j]).sum() * (h**3)
+
+        # Compute <∇ψᵢ, ∇Φ> + μ²<ψᵢ, Φ> - <ψᵢ, J>
+        grad_phi = np.gradient(phi, h, axis=[0, 1, 2])
+        grad_psi_i = np.gradient(basis_functions[i], h, axis=[0, 1, 2])
+
+        grad_cross = (grad_psi_i[0] * grad_phi[0] +
+                     grad_psi_i[1] * grad_phi[1] +
+                     grad_psi_i[2] * grad_phi[2])
+
+        b[i] = (coeff * grad_cross + mu**2 * basis_functions[i] * phi -
+                basis_functions[i] * J).sum() * (h**3)
+
+    # Solve for correction coefficients λ
+    try:
+        lambdas = np.linalg.solve(A, b)
+    except np.linalg.LinAlgError:
+        # If singular, use pseudoinverse
+        lambdas = np.linalg.pinv(A) @ b
+
+    # Apply correction: Φ' = Φ - ∑λₖψₖ
+    phi_corrected = phi.copy()
+    for i in range(n_basis):
+        phi_corrected -= lambdas[i] * basis_functions[i]
+
+    return phi_corrected
 
 
-def decompose_by_zones(grid: Dict[str, np.ndarray], integrand: np.ndarray,
+def decompose_by_zones(grid: Dict[str, Any], integrand: np.ndarray,
                       R: float) -> Dict[str, float]:
     """
     Decompose the integrand into contributions from different spatial zones.
@@ -109,7 +217,33 @@ def decompose_by_zones(grid: Dict[str, np.ndarray], integrand: np.ndarray,
     Returns:
         Dictionary with zone contributions: {'core': val, 'ring': val, 'far': val}
     """
-    raise NotImplementedError
+    h = grid["h"]
+    x, y, z = grid["x"], grid["y"], grid["z"]
+
+    # Compute radial distance from z-axis
+    rho = np.sqrt(x**2 + y**2)
+
+    # Define zone boundaries
+    core_radius = 0.5 * R   # Near the tube region
+    ring_inner = 0.8 * R    # Inner boundary of ring zone
+    ring_outer = 1.2 * R    # Outer boundary of ring zone
+    # Far zone is everything beyond ring_outer
+
+    # Create zone masks
+    core_mask = (rho <= core_radius) & (np.abs(z) <= 0.2 * R)
+    ring_mask = (rho >= ring_inner) & (rho <= ring_outer) & (np.abs(z) <= 0.5 * R)
+    far_mask = (rho > ring_outer) | (np.abs(z) > 0.5 * R)
+
+    # Compute zone contributions
+    core_contrib = (integrand * core_mask).sum() * (h**3)
+    ring_contrib = (integrand * ring_mask).sum() * (h**3)
+    far_contrib = (integrand * far_mask).sum() * (h**3)
+
+    return {
+        'core': float(core_contrib),
+        'ring': float(ring_contrib),
+        'far': float(far_contrib)
+    }
 
 
 def check_balance_convergence(I_bal: float, I_scale: float,
@@ -125,10 +259,10 @@ def check_balance_convergence(I_bal: float, I_scale: float,
     Returns:
         True if |I_bal| ≤ tolerance * I_scale, False otherwise
     """
-    raise NotImplementedError
+    return abs(I_bal) <= tolerance * I_scale
 
 
-def compute_characteristic_scale(grid: Dict[str, np.ndarray], phi: np.ndarray,
+def compute_characteristic_scale(grid: Dict[str, Any], phi: np.ndarray,
                                J: np.ndarray) -> float:
     """
     Compute the characteristic scale I_scale for balance tolerance checking.
@@ -143,4 +277,19 @@ def compute_characteristic_scale(grid: Dict[str, np.ndarray], phi: np.ndarray,
     Returns:
         Characteristic scale for tolerance checking
     """
-    raise NotImplementedError
+    h = grid["h"]
+
+    # Compute ∫|∇Φ|² dV
+    grad_phi = np.gradient(phi, h, axis=[0, 1, 2])
+    grad2_integral = (grad_phi[0]**2 + grad_phi[1]**2 + grad_phi[2]**2).sum() * (h**3)
+
+    # Compute ∫Φ² dV
+    phi2_integral = (phi**2).sum() * (h**3)
+
+    # Compute ∫|ΦJ| dV
+    phi_J_integral = np.abs(phi * J).sum() * (h**3)
+
+    # Return the maximum as characteristic scale
+    I_scale = max(grad2_integral, phi2_integral, phi_J_integral)
+
+    return float(I_scale)
