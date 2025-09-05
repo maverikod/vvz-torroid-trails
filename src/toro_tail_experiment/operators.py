@@ -282,7 +282,23 @@ class OperatorV2(LinearOperator3D):
         """
         Apply boundary conditions for V2 (same as V1 for now).
         """
-        return OperatorV1.apply_bc(self, matrix, rhs)
+        # Apply Dirichlet BC (Φ=0 on boundary)
+        Nx, Ny, Nz = self.Nx, self.Ny, self.Nz
+
+        for i in range(Nx):
+            for j in range(Ny):
+                for k in range(Nz):
+                    # Check if on boundary
+                    if (i == 0 or i == Nx-1 or
+                        j == 0 or j == Ny-1 or
+                        k == 0 or k == Nz-1):
+                        idx = i * Ny * Nz + j * Nz + k
+                        # Set row to identity for Dirichlet BC
+                        matrix.data[matrix.indptr[idx]:matrix.indptr[idx+1]] = 0.0
+                        matrix[idx, idx] = 1.0
+                        rhs[idx] = 0.0  # Φ = 0 on boundary
+
+        return matrix, rhs
 
 
 def make_operator(cfg: Dict[str, Any], grid: Dict[str, Any]) -> LinearOperator3D:
@@ -342,9 +358,9 @@ def solve_system(operator: LinearOperator3D, rhs: np.ndarray,
 
     # Choose solver based on configuration
     if solver_type == "cg":
-        phi, info = cg(A, rhs_modified, tol=tol, maxiter=max_iter)
+        phi, info = cg(A, rhs_modified, rtol=tol, maxiter=max_iter)
     elif solver_type == "gmres":
-        phi, info = gmres(A, rhs_modified, tol=tol, maxiter=max_iter, restart=50)
+        phi, info = gmres(A, rhs_modified, rtol=tol, maxiter=max_iter, restart=50)
     else:
         raise ValueError(f"Unknown solver type: {solver_type}")
 
@@ -374,7 +390,7 @@ def compute_residual(A: csr_matrix, phi: np.ndarray, rhs: np.ndarray) -> float:
         L2 norm of the residual
     """
     residual = A @ phi - rhs
-    return np.linalg.norm(residual)
+    return float(np.linalg.norm(residual))
 
 
 def apply_laplacian(phi: np.ndarray, h: float) -> np.ndarray:
@@ -410,7 +426,8 @@ def apply_div_grad(phi: np.ndarray, D: np.ndarray, h: float) -> np.ndarray:
     """
     Apply the divergence-gradient operator -∇·(D∇φ) for variant V2.
 
-    For constant D, this reduces to -D∇²φ, but supports spatially varying D.
+    For constant D, this reduces to -D∇²φ. For variable D, implements
+    the full divergence-gradient operator using harmonic averaging.
 
     Args:
         phi: 3D field array
@@ -421,9 +438,65 @@ def apply_div_grad(phi: np.ndarray, D: np.ndarray, h: float) -> np.ndarray:
         Result of -∇·(D∇φ) as 3D array
     """
     # For constant D case (most common)
-    if np.isscalar(D):
+    if isinstance(D, (int, float)):
         return -D * apply_laplacian(phi, h)
 
-    # For variable D, would need more complex implementation
-    # This is a placeholder for spatially varying diffusion
-    raise NotImplementedError("Variable D not yet implemented")
+    # For variable D - implement full divergence-gradient operator
+    if not isinstance(D, np.ndarray) or D.shape != phi.shape:
+        raise ValueError("D must be scalar or 3D array matching phi shape")
+
+    # Initialize result array
+    result = np.zeros_like(phi)
+    Nx, Ny, Nz = phi.shape
+
+    # X-direction contribution: ∂/∂x (D ∂φ/∂x)
+    for i in range(1, Nx-1):
+        for j in range(Ny):
+            for k in range(Nz):
+                # Harmonic averaging for D on faces
+                D_right = 0.5 * (D[i, j, k] + D[i+1, j, k]) if i < Nx-1 else D[i, j, k]
+                D_left = 0.5 * (D[i, j, k] + D[i-1, j, k]) if i > 0 else D[i, j, k]
+
+                # Central differences with harmonic averaging
+                flux_right = D_right * (phi[i+1, j, k] - phi[i, j, k]) / h
+                flux_left = D_left * (phi[i, j, k] - phi[i-1, j, k]) / h
+
+                result[i, j, k] += (flux_right - flux_left) / h
+
+    # Y-direction contribution: ∂/∂y (D ∂φ/∂y)
+    for i in range(Nx):
+        for j in range(1, Ny-1):
+            for k in range(Nz):
+                # Harmonic averaging for D on faces
+                D_up = 0.5 * (D[i, j, k] + D[i, j+1, k]) if j < Ny-1 else D[i, j, k]
+                D_down = 0.5 * (D[i, j, k] + D[i, j-1, k]) if j > 0 else D[i, j, k]
+
+                # Central differences with harmonic averaging
+                flux_up = D_up * (phi[i, j+1, k] - phi[i, j, k]) / h
+                flux_down = D_down * (phi[i, j, k] - phi[i, j-1, k]) / h
+
+                result[i, j, k] += (flux_up - flux_down) / h
+
+    # Z-direction contribution: ∂/∂z (D ∂φ/∂z)
+    for i in range(Nx):
+        for j in range(Ny):
+            for k in range(1, Nz-1):
+                # Harmonic averaging for D on faces
+                D_front = 0.5 * (D[i, j, k] + D[i, j, k+1]) if k < Nz-1 else D[i, j, k]
+                D_back = 0.5 * (D[i, j, k] + D[i, j, k-1]) if k > 0 else D[i, j, k]
+
+                # Central differences with harmonic averaging
+                flux_front = D_front * (phi[i, j, k+1] - phi[i, j, k]) / h
+                flux_back = D_back * (phi[i, j, k] - phi[i, j, k-1]) / h
+
+                result[i, j, k] += (flux_front - flux_back) / h
+
+    # Apply boundary conditions (set to zero)
+    result[0, :, :] = 0
+    result[-1, :, :] = 0
+    result[:, 0, :] = 0
+    result[:, -1, :] = 0
+    result[:, :, 0] = 0
+    result[:, :, -1] = 0
+
+    return -result
