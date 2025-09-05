@@ -23,7 +23,7 @@ class LinearOperator3D:
     V2: (-∇·(D∇) + μ²)Φ = J
     """
 
-    def __init__(self, cfg: Dict[str, Any], grid: Dict[str, np.ndarray]):
+    def __init__(self, cfg: Dict[str, Any], grid: Dict[str, Any]):
         """
         Initialize the operator with configuration and grid.
 
@@ -31,7 +31,19 @@ class LinearOperator3D:
             cfg: Configuration dictionary
             grid: Computational grid from geometry.make_grid()
         """
-        raise NotImplementedError
+        self.cfg = cfg
+        self.grid = grid
+        self.h = grid["h"]
+        self.variant = cfg.get("variant", "V1")
+        self.alpha = float(cfg.get("alpha", 1.0))
+        self.D = float(cfg.get("D", 1.0))
+        self.mu = float(cfg.get("mu", 0.0))
+        self.bc_type = cfg.get("bc", "dirichlet")
+
+        # Get grid dimensions
+        x, y, z = grid["x"], grid["y"], grid["z"]
+        self.Nx, self.Ny, self.Nz = x.shape
+        self.N_total = self.Nx * self.Ny * self.Nz
 
     def discretize(self) -> csr_matrix:
         """
@@ -56,7 +68,224 @@ class LinearOperator3D:
         raise NotImplementedError
 
 
-def make_operator(cfg: Dict[str, Any], grid: Dict[str, np.ndarray]) -> LinearOperator3D:
+class OperatorV1(LinearOperator3D):
+    """
+    Implementation of variant V1: (-α∇² + μ²)Φ = J
+
+    Uses second-order finite differences for the Laplacian.
+    """
+
+    def discretize(self) -> csr_matrix:
+        """
+        Create the discrete operator matrix for V1.
+
+        Returns:
+            Sparse CSR matrix for (-α∇² + μ²)
+        """
+        h = self.h
+        Nx, Ny, Nz = self.Nx, self.Ny, self.Nz
+
+        # Laplacian stencil coefficients
+        center = -6.0 / (h**2)  # -∇² coefficient
+        face = 1.0 / (h**2)     # neighbor coefficients
+
+        # Initialize sparse matrix
+        from scipy.sparse import csr_matrix
+        import numpy as np
+
+        # Calculate total number of non-zero entries
+        # Each interior point has 7 neighbors (6 faces + center)
+        # Boundary points have fewer
+        nnz = 7 * Nx * Ny * Nz  # overestimate for simplicity
+        row = np.zeros(nnz, dtype=int)
+        col = np.zeros(nnz, dtype=int)
+        data = np.zeros(nnz, dtype=float)
+
+        idx = 0
+        for i in range(Nx):
+            for j in range(Ny):
+                for k in range(Nz):
+                    # Linear index
+                    center_idx = i * Ny * Nz + j * Nz + k
+
+                    # Center point: -α*(-6/h²) + μ²
+                    laplacian_coeff = self.alpha * (-6.0 / (h**2))
+                    reaction_coeff = self.mu**2
+                    data[idx] = laplacian_coeff + reaction_coeff
+                    row[idx] = center_idx
+                    col[idx] = center_idx
+                    idx += 1
+
+                    # Face neighbors (x-direction)
+                    if i > 0:
+                        data[idx] = self.alpha * face
+                        row[idx] = center_idx
+                        col[idx] = (i-1) * Ny * Nz + j * Nz + k
+                        idx += 1
+                    if i < Nx-1:
+                        data[idx] = self.alpha * face
+                        row[idx] = center_idx
+                        col[idx] = (i+1) * Ny * Nz + j * Nz + k
+                        idx += 1
+
+                    # Face neighbors (y-direction)
+                    if j > 0:
+                        data[idx] = self.alpha * face
+                        row[idx] = center_idx
+                        col[idx] = i * Ny * Nz + (j-1) * Nz + k
+                        idx += 1
+                    if j < Ny-1:
+                        data[idx] = self.alpha * face
+                        row[idx] = center_idx
+                        col[idx] = i * Ny * Nz + (j+1) * Nz + k
+                        idx += 1
+
+                    # Face neighbors (z-direction)
+                    if k > 0:
+                        data[idx] = self.alpha * face
+                        row[idx] = center_idx
+                        col[idx] = i * Ny * Nz + j * Nz + (k-1)
+                        idx += 1
+                    if k < Nz-1:
+                        data[idx] = self.alpha * face
+                        row[idx] = center_idx
+                        col[idx] = i * Ny * Nz + j * Nz + (k+1)
+                        idx += 1
+
+        # Truncate arrays to actual size
+        row = row[:idx]
+        col = col[:idx]
+        data = data[:idx]
+
+        return csr_matrix((data, (row, col)), shape=(self.N_total, self.N_total))
+
+    def apply_bc(self, matrix: csr_matrix, rhs: np.ndarray) -> Tuple[csr_matrix, np.ndarray]:
+        """
+        Apply boundary conditions for V1.
+
+        Args:
+            matrix: The operator matrix
+            rhs: Right-hand side vector
+
+        Returns:
+            Modified matrix and RHS with boundary conditions applied
+        """
+        # For simplicity, implement Dirichlet BC (Φ=0 on boundary)
+        # This is a basic implementation - could be extended for Neumann
+        Nx, Ny, Nz = self.Nx, self.Ny, self.Nz
+
+        for i in range(Nx):
+            for j in range(Ny):
+                for k in range(Nz):
+                    # Check if on boundary
+                    if (i == 0 or i == Nx-1 or
+                        j == 0 or j == Ny-1 or
+                        k == 0 or k == Nz-1):
+                        idx = i * Ny * Nz + j * Nz + k
+                        # Set row to identity for Dirichlet BC
+                        matrix.data[matrix.indptr[idx]:matrix.indptr[idx+1]] = 0.0
+                        matrix[idx, idx] = 1.0
+                        rhs[idx] = 0.0  # Φ = 0 on boundary
+
+        return matrix, rhs
+
+
+class OperatorV2(LinearOperator3D):
+    """
+    Implementation of variant V2: (-∇·(D∇) + μ²)Φ = J
+
+    For constant D, this reduces to -D∇² + μ².
+    """
+
+    def discretize(self) -> csr_matrix:
+        """
+        Create the discrete operator matrix for V2.
+
+        For constant D, this is similar to V1 but with D instead of α.
+        For variable D, would need more complex discretization.
+
+        Returns:
+            Sparse CSR matrix for (-D∇² + μ²)
+        """
+        # For now, implement constant D case (same as V1 with α=D)
+        h = self.h
+        Nx, Ny, Nz = self.Nx, self.Ny, self.Nz
+
+        # Laplacian stencil coefficients
+        center = -6.0 / (h**2)  # -∇² coefficient
+        face = 1.0 / (h**2)     # neighbor coefficients
+
+        # Initialize sparse matrix
+        from scipy.sparse import csr_matrix
+        import numpy as np
+
+        nnz = 7 * Nx * Ny * Nz
+        row = np.zeros(nnz, dtype=int)
+        col = np.zeros(nnz, dtype=int)
+        data = np.zeros(nnz, dtype=float)
+
+        idx = 0
+        for i in range(Nx):
+            for j in range(Ny):
+                for k in range(Nz):
+                    center_idx = i * Ny * Nz + j * Nz + k
+
+                    # Center point: -D*(-6/h²) + μ²
+                    laplacian_coeff = self.D * (-6.0 / (h**2))
+                    reaction_coeff = self.mu**2
+                    data[idx] = laplacian_coeff + reaction_coeff
+                    row[idx] = center_idx
+                    col[idx] = center_idx
+                    idx += 1
+
+                    # Face neighbors (same as V1)
+                    if i > 0:
+                        data[idx] = self.D * face
+                        row[idx] = center_idx
+                        col[idx] = (i-1) * Ny * Nz + j * Nz + k
+                        idx += 1
+                    if i < Nx-1:
+                        data[idx] = self.D * face
+                        row[idx] = center_idx
+                        col[idx] = (i+1) * Ny * Nz + j * Nz + k
+                        idx += 1
+
+                    if j > 0:
+                        data[idx] = self.D * face
+                        row[idx] = center_idx
+                        col[idx] = i * Ny * Nz + (j-1) * Nz + k
+                        idx += 1
+                    if j < Ny-1:
+                        data[idx] = self.D * face
+                        row[idx] = center_idx
+                        col[idx] = i * Ny * Nz + (j+1) * Nz + k
+                        idx += 1
+
+                    if k > 0:
+                        data[idx] = self.D * face
+                        row[idx] = center_idx
+                        col[idx] = i * Ny * Nz + j * Nz + (k-1)
+                        idx += 1
+                    if k < Nz-1:
+                        data[idx] = self.D * face
+                        row[idx] = center_idx
+                        col[idx] = i * Ny * Nz + j * Nz + (k+1)
+                        idx += 1
+
+        row = row[:idx]
+        col = col[:idx]
+        data = data[:idx]
+
+        return csr_matrix((data, (row, col)), shape=(self.N_total, self.N_total))
+
+    def apply_bc(self, matrix: csr_matrix, rhs: np.ndarray) -> Tuple[csr_matrix, np.ndarray]:
+        """
+        Apply boundary conditions for V2 (same as V1 for now).
+        """
+        return OperatorV1.apply_bc(self, matrix, rhs)
+
+
+def make_operator(cfg: Dict[str, Any], grid: Dict[str, Any]) -> LinearOperator3D:
     """
     Factory function to create the appropriate operator based on configuration.
 
@@ -70,7 +299,13 @@ def make_operator(cfg: Dict[str, Any], grid: Dict[str, np.ndarray]) -> LinearOpe
     Raises:
         ValueError: If variant is not 'V1' or 'V2'
     """
-    raise NotImplementedError
+    variant = cfg.get("variant", "V1")
+    if variant == "V1":
+        return OperatorV1(cfg, grid)
+    elif variant == "V2":
+        return OperatorV2(cfg, grid)
+    else:
+        raise ValueError(f"Unknown operator variant: {variant}. Must be 'V1' or 'V2'")
 
 
 def solve_system(operator: LinearOperator3D, rhs: np.ndarray,
@@ -94,22 +329,52 @@ def solve_system(operator: LinearOperator3D, rhs: np.ndarray,
         Target residual tolerance is 1e-8 as per technical specification.
         Supports both CG and GMRES solvers with automatic preconditioning.
     """
-    raise NotImplementedError
+    if solver_config is None:
+        solver_config = {}
+
+    tol = solver_config.get("tol", 1e-8)
+    max_iter = solver_config.get("max_iter", 1000)
+    solver_type = solver_config.get("solver", "cg")
+
+    # Get the discretized operator matrix
+    A = operator.discretize()
+    A, rhs_modified = operator.apply_bc(A, rhs)
+
+    # Choose solver based on configuration
+    if solver_type == "cg":
+        phi, info = cg(A, rhs_modified, tol=tol, maxiter=max_iter)
+    elif solver_type == "gmres":
+        phi, info = gmres(A, rhs_modified, tol=tol, maxiter=max_iter, restart=50)
+    else:
+        raise ValueError(f"Unknown solver type: {solver_type}")
+
+    # Compute final residual
+    residual = compute_residual(A, phi, rhs_modified)
+
+    solver_info = {
+        "converged": info == 0,
+        "iterations": info if info > 0 else max_iter,
+        "residual": residual,
+        "solver": solver_type
+    }
+
+    return phi, solver_info
 
 
-def compute_residual(operator: LinearOperator3D, phi: np.ndarray, rhs: np.ndarray) -> float:
+def compute_residual(A: csr_matrix, phi: np.ndarray, rhs: np.ndarray) -> float:
     """
     Compute the residual ||A*phi - rhs|| for convergence checking.
 
     Args:
-        operator: The linear operator
+        A: The operator matrix
         phi: Solution vector
         rhs: Right-hand side vector
 
     Returns:
         L2 norm of the residual
     """
-    raise NotImplementedError
+    residual = A @ phi - rhs
+    return np.linalg.norm(residual)
 
 
 def apply_laplacian(phi: np.ndarray, h: float) -> np.ndarray:
@@ -125,7 +390,20 @@ def apply_laplacian(phi: np.ndarray, h: float) -> np.ndarray:
     Returns:
         Laplacian of phi as 3D array
     """
-    raise NotImplementedError
+    # Second derivatives in each direction
+    d2phi_dx2 = (np.roll(phi, -1, axis=0) - 2*phi + np.roll(phi, 1, axis=0)) / (h**2)
+    d2phi_dy2 = (np.roll(phi, -1, axis=1) - 2*phi + np.roll(phi, 1, axis=1)) / (h**2)
+    d2phi_dz2 = (np.roll(phi, -1, axis=2) - 2*phi + np.roll(phi, 1, axis=2)) / (h**2)
+
+    # Handle boundaries (set to zero for simplicity)
+    d2phi_dx2[0, :, :] = 0
+    d2phi_dx2[-1, :, :] = 0
+    d2phi_dy2[:, 0, :] = 0
+    d2phi_dy2[:, -1, :] = 0
+    d2phi_dz2[:, :, 0] = 0
+    d2phi_dz2[:, :, -1] = 0
+
+    return d2phi_dx2 + d2phi_dy2 + d2phi_dz2
 
 
 def apply_div_grad(phi: np.ndarray, D: np.ndarray, h: float) -> np.ndarray:
@@ -142,4 +420,10 @@ def apply_div_grad(phi: np.ndarray, D: np.ndarray, h: float) -> np.ndarray:
     Returns:
         Result of -∇·(D∇φ) as 3D array
     """
-    raise NotImplementedError
+    # For constant D case (most common)
+    if np.isscalar(D):
+        return -D * apply_laplacian(phi, h)
+
+    # For variable D, would need more complex implementation
+    # This is a placeholder for spatially varying diffusion
+    raise NotImplementedError("Variable D not yet implemented")
